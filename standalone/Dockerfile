@@ -1,4 +1,19 @@
-FROM python:3.10-slim-bullseye
+# --- Stage 1: Build frontend assets ---
+FROM node:20 AS frontend-builder
+
+# Copy source and build static assets
+WORKDIR /app
+
+COPY django-helpdesk/ .
+
+# Enable Corepack and install deps
+RUN corepack enable && corepack prepare yarn@4.9.4 --activate
+RUN yarn install
+COPY . .
+RUN yarn build:static
+
+# --- Stage 2: Main Django image ---
+FROM python:3.11-slim-bullseye AS app
 LABEL src=https://github.com/django-helpdesk/django-helpdesk
 RUN apt-get update
 RUN apt-get install -yqq \
@@ -6,15 +21,31 @@ RUN apt-get install -yqq \
    postgresql-client \
    cron \
    git
-COPY requirements.txt /opt/django-helpdesk/requirements.txt
-COPY standalone/extra-requirements.txt /opt/django-helpdesk/standalone/extra-requirements.txt
-RUN pip3 install -r /opt/django-helpdesk/requirements.txt
-RUN pip3 install -r /opt/django-helpdesk/standalone/extra-requirements.txt
-COPY . /opt/django-helpdesk
+
+# Copy directories
+COPY django-helpdesk/src/ /opt/django-helpdesk/src/
+COPY django-helpdesk/standalone/ /opt/django-helpdesk/standalone/
+COPY --from=frontend-builder /app/src/helpdesk/static/helpdesk/vendor /opt/django-helpdesk/src/helpdesk/static/helpdesk/vendor
+
+# Copy files
+COPY django-helpdesk/pyproject.toml /opt/django-helpdesk/
+COPY django-helpdesk/README.rst /opt/django-helpdesk/
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+RUN pip3 install --upgrade pip
+RUN pip3 install packaging
 WORKDIR /opt/django-helpdesk
-RUN pip3 install -e .
-RUN DJANGO_HELPDESK_SECRET_KEY=foo python3 standalone/manage.py collectstatic
+
+ENV UV_SYSTEM_PYTHON=1
+RUN uv sync
+RUN uv pip install -r /opt/django-helpdesk/standalone/requirements.txt
+
+WORKDIR /opt/django-helpdesk/standalone
+ENV DJANGO_SETTINGS_MODULE=standalone.config.settings
+ENV PYTHONPATH=/opt/django-helpdesk/src:/opt/django-helpdesk
+
+RUN DJANGO_HELPDESK_SECRET_KEY=foo python3 manage.py collectstatic --noinput
 
 RUN echo "* * * * * root . /etc/env && /usr/local/bin/python3 /opt/django-helpdesk/standalone/manage.py get_email >> /var/log/cron.log 2>&1" > /etc/crontab
 RUN chmod 0644 /etc/crontab
-ENTRYPOINT sh /opt/django-helpdesk/standalone/entrypoint.sh
+ENTRYPOINT [ "/opt/django-helpdesk/standalone/entrypoint.sh" ]
